@@ -15,7 +15,9 @@ import hashlib, json, os, re, struct, sys, zlib
 MAX_OUT = 200_000_000          # stop decompression bombs
 CJK_ORDER = {"Japan1", "Japan2", "KR", "GB1", "CNS1", "Korea1"}
 CJK_CMAP = re.compile(r"JIS|RKSJ|EUC|GB|Big5|B5|ETen|HKscs|KSC|CNS|UniKS|UniAKR|^(Add|Ext|NWP|Hojo|Hankaku|Hiragana|Katakana|Roman|WP-Symbol|H$|V$)", re.I)
-CJK_NAME = re.compile(r"gothic|mincho|meiryo|\bmeiryo|yu(go|min)|hiragino|kozuka|ryumin|heisei|sim(sun|hei)|ming(liu)?|nsimsun|kaiti|fangsong|batang|dotum|gulim|malgun|noto.*cjk|sourcehan|stsong|stheiti|msung|mhei|hysmyeongjo|hygothic|ipa(ex)?(m|g)", re.I)
+CJK_NAME = re.compile(r"gothic|mincho|meiryo|\bmeiryo|yu(go|min)|hiragino|kozuka|kozmin|kozgo|ryumin|heisei|sim(sun|hei)|ming(liu)?|nsimsun|kaiti|fangsong|batang|dotum|gulim|malgun|noto(sans|serif).*(cjk|jp|kr|sc|tc|hk)|yahei|jhenghei|dengxian|pingfang|[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7a3]|sourcehan|stsong|stheiti|msung|mhei|hysmyeongjo|hygothic|ipa(ex)?(m|g)", re.I)
+
+LATIN_GOTHIC = re.compile(r"(century|franklin|letter|news|trade|copperplate|bank|urw|avant ?garde|itc|highway|league|pathway|special|engravers)[\s_-]*gothic", re.I)
 
 
 class Name(str): pass
@@ -105,9 +107,10 @@ class Crypt:
     def __init__(self, pdf, d, fid):
         g = lambda k, v=None: (lambda x: v if x is None else x)(pdf.get(d.get(k)))
         if g("Filter") != "Standard": raise Bad("encrypted")
-        R, V = g("R", 0), g("V", 0); n = g("Length", 40)//8; self.kind = "V2"
+        R, V = g("R", 0), g("V", 0); n = g("Length", 40)//8; self.kind = self.text_kind = "V2"
         if V in (4, 5):
             cf = pdf.dict(pdf.dict(d.get("CF")).get(g("StmF", "Identity"))); self.kind = pdf.get(cf.get("CFM")) or "None"; n = 16
+            self.text_kind = pdf.get(pdf.dict(pdf.dict(d.get("CF")).get(g("StrF", "Identity"))).get("CFM")) or "None"
         elif V == 1: n = 5
         O, U = g("O"), g("U")
         if R in (5, 6):
@@ -134,12 +137,15 @@ class Crypt:
             k = (hashlib.sha256, hashlib.sha384, hashlib.sha512)[sum(e[:16]) % 3](e).digest(); i += 1
             if i >= 64 and e[-1] <= i-32: return k[:32]
 
-    def stream(self, raw, num, gen):
-        if self.kind in ("None", "Identity"): return raw
+    def stream(self, raw, num, gen, text=False):
+        kind = self.text_kind if text else self.kind
+        if kind in ("None", "Identity"): return raw
         k = self.key
-        if self.kind != "AESV3":
-            k = hashlib.md5(k+struct.pack("<I", num)[:3]+struct.pack("<I", gen)[:2]+(b"sAlT" if self.kind == "AESV2" else b"")).digest()[:min(len(k)+5, 16)]
-        return rc4(k, raw) if self.kind == "V2" else AES(k).cbc(raw[16:], raw[:16])
+        if kind != "AESV3":
+            k = hashlib.md5(k+struct.pack("<I", num)[:3]+struct.pack("<I", gen)[:2]+(b"sAlT" if kind == "AESV2" else b"")).digest()[:min(len(k)+5, 16)]
+        if kind == "V2": return rc4(k, raw)
+        out = AES(k).cbc(raw[16:], raw[:16])
+        return out[:-out[-1]] if text and out else out
 
 
 class Lexer:
@@ -214,17 +220,17 @@ class Lexer:
 class PDF:
     def __init__(self, data):
         if b"%PDF-" not in data[:2048]: raise Bad("not a PDF")
-        self.data, self.objs, self.streams = data, {}, {}
+        self.data, self.objs, self.streams, self.at, self.gen = data, {}, {}, {}, {}
         self.crypt = None; trailers = []
         # Scan for objects instead of trusting the xref table: broken tables are common.
-        packed = []; pos = 0; head = re.compile(rb"(?<![0-9])(\d{1,10})[\0\t\n\f\r ]+(\d{1,5})[\0\t\n\f\r ]+obj(?![a-z])")
+        packed = {}; pos = 0; head = re.compile(rb"(?<![0-9])(\d{1,10})[\0\t\n\f\r ]+(\d{1,5})[\0\t\n\f\r ]+obj(?![a-z])")
         while True:
             m = head.search(data, pos)
             if not m: break
             pos = m.end(); lx = Lexer(data, pos)
             try: o = lx.read()
             except (Bad, IndexError): continue
-            n = int(m[1]); self.objs[n] = o; pos = max(pos, lx.i)
+            n = int(m[1]); self.objs[n] = o; self.at[n] = m.start(); self.gen[n] = int(m[2]); pos = max(pos, lx.i)
             self.streams.pop(n, None)
             if isinstance(o, dict):
                 s = re.compile(rb"[\0\t\n\f\r ]*stream(\r\n|\n|\r)?").match(data, lx.i)
@@ -233,24 +239,36 @@ class PDF:
                     e = s.end()+L if type(L) is int and L >= 0 and re.match(rb"\s*endstream", data[s.end()+L:s.end()+L+20]) else data.find(b"endstream", s.end())
                     if e < 0: e = len(data)
                     self.streams[n] = (s.end(), e); pos = e
-                    if o.get("Type") == "ObjStm": packed.append(n)
-                    if o.get("Type") == "XRef": trailers.append(o)
+                    if o.get("Type") == "ObjStm": packed[m.start()] = (n, o, self.streams[n])
+                    if o.get("Type") == "XRef": trailers.append((m.start(), o))
         for m in re.finditer(rb"trailer", data):
             try: t = Lexer(data, m.end()).read()
             except (Bad, IndexError): continue
-            if isinstance(t, dict): trailers.append(t)
+            if isinstance(t, dict): trailers.append((m.start(), t))
+        trailers = [t for _, t in sorted(trailers, key=lambda x: x[0])]
         locked = [t for t in trailers if t.get("Encrypt") is not None]
         if locked:
             fid = next((i[0] for i in (self.get(t.get("ID")) for t in locked) if isinstance(i, list) and i and isinstance(i[0], bytes)), b"")
             try: self.crypt = Crypt(self, self.dict(locked[-1]["Encrypt"]), fid)
             except (TypeError, IndexError, AttributeError): raise Bad("encrypted")
-        self.unread = 0
-        for n in packed:
-            try: self.unpack(n)
+            if self.crypt:
+                for n, o in self.objs.items(): self.decrypt_ordering(o, n)
+        self.trailers = trailers; self.unread = 0
+        for at, x in sorted(packed.items()):
+            try: self.unpack(at, *x)
             except (Bad, zlib.error, ValueError, IndexError): self.unread += 1
 
-    def unpack(self, n):
-        d = self.objs[n]; a, e = self.streams[n]; f = self.get(d.get("Filter")); raw = self.data[a:e]
+    def decrypt_ordering(self, o, n, depth=0):
+        """strings in an encrypted file are encrypted too; this is the only one we read"""
+        if depth > 60: return
+        if isinstance(o, dict):
+            if isinstance(o.get("Ordering"), bytes): o["Ordering"] = self.crypt.stream(o["Ordering"], n, self.gen.get(n, 0), text=True)
+            o = list(o.values())
+        if isinstance(o, list):
+            for x in o: self.decrypt_ordering(x, n, depth+1)
+
+    def unpack(self, at, n, d, span):
+        a, e = span; f = self.get(d.get("Filter")); raw = self.data[a:e]
         if self.crypt: raw = self.crypt.stream(raw, n, 0)
         if isinstance(f, list): f = f[0] if len(f) == 1 else ("many" if f else None)
         if f == "FlateDecode":
@@ -261,8 +279,8 @@ class PDF:
         if type(first) is not int or type(cnt) is not int: raise Bad("object stream")
         nums = [int(x) for x in raw[:first].split()[:2*cnt]]
         for num, off in zip(nums[::2], nums[1::2]):
-            if num in self.objs: continue                   # a later plain copy wins
-            self.objs[num] = Lexer(raw, first+off).read()
+            if self.at.get(num, -1) > at: continue           # an update further down the file wins
+            self.objs[num] = Lexer(raw, first+off).read(); self.at[num] = at; self.streams.pop(num, None)
 
     def get(self, o):
         for _ in range(20):
@@ -274,7 +292,9 @@ class PDF:
         o = self.get(o); return o if isinstance(o, dict) else {}
 
     def pages(self):
-        roots = [o for o in self.objs.values() if isinstance(o, dict) and o.get("Type") == "Catalog"]
+        roots = [self.objs[n] for n in sorted(self.objs, key=self.at.get) if isinstance(self.objs[n], dict) and self.objs[n].get("Type") == "Catalog"]
+        roots += [d for d in (self.dict(t.get("Root")) for t in self.trailers) if self.dict(d.get("Pages"))]
+        self.root = roots[-1] if roots else {}
         out = []; seen = set()
         def walk(ref, res, depth):
             if depth > 60 or (isinstance(ref, Ref) and int(ref) in seen): return
@@ -288,8 +308,13 @@ class PDF:
     def fonts(self, res, seen, depth=0):
         """fonts reachable from a resource dictionary, including forms and patterns"""
         r = self.dict(res)
-        for f in self.dict(r.get("Font")).values(): yield self.dict(f)
+        for f in self.dict(r.get("Font")).values():
+            f = self.dict(f); yield f
+            if "Resources" in f and depth <= 12 and id(f) not in seen: seen.add(id(f)); yield from self.fonts(f["Resources"], seen, depth+1)
         if depth > 12: return
+        for x in self.dict(r.get("ExtGState")).values():
+            x = self.dict(self.dict(self.dict(x).get("SMask")).get("G"))
+            if "Resources" in x and id(x) not in seen: seen.add(id(x)); yield from self.fonts(x["Resources"], seen, depth+1)
         for kind in ("XObject", "Pattern"):
             for x in self.dict(r.get(kind)).values():
                 key = int(x) if isinstance(x, Ref) else id(x)
@@ -297,13 +322,27 @@ class PDF:
                 seen.add(key); d = self.dict(x)
                 if "Resources" in d: yield from self.fonts(d["Resources"], seen, depth+1)
 
+    def field_font(self, a):
+        """the font a viewer uses to draw a filled-in form field that has no picture of its own"""
+        form = self.dict(self.root.get("AcroForm")); got = {}; x = a
+        for _ in range(20):
+            for k in ("V", "DA"): got.setdefault(k, self.get(x.get(k)))
+            if got["V"] is None: got.pop("V")
+            if got["DA"] is None: got.pop("DA")
+            x = self.dict(x.get("Parent"))
+            if not x: break
+        da = got.get("DA") or self.get(form.get("DA"))
+        if not got.get("V") or not isinstance(da, bytes): return {}
+        m = re.search(rb"/([^\s/]+)\s+[-\d.]+\s+Tf", da)
+        return self.dict(self.dict(self.dict(form.get("DR")).get("Font")).get(m[1].decode("latin-1"))) if m else {}
+
     def risky(self, f):
         """name of a CJK font that is not embedded, or None"""
         sub = self.get(f.get("Subtype")); base = str(self.get(f.get("BaseFont")) or "(no name)"); enc = self.get(f.get("Encoding"))
         if sub == "Type0":
             kids = self.get(f.get("DescendantFonts")); d = self.dict(kids[0]) if isinstance(kids, list) and kids else {}
-            order = self.get(self.dict(d.get("CIDSystemInfo")).get("Ordering")); order = order.decode("latin-1") if isinstance(order, bytes) else ""
-            cjk = order in CJK_ORDER or (isinstance(enc, Name) and bool(CJK_CMAP.search(enc)) and not enc.startswith("Identity")) or bool(CJK_NAME.search(base))
+            order = self.get(self.dict(d.get("CIDSystemInfo")).get("Ordering")); order = order.decode("latin-1").strip("\0") if isinstance(order, bytes) else ""
+            cjk = order in CJK_ORDER or (isinstance(enc, Name) and bool(CJK_CMAP.search(enc)) and not enc.startswith("Identity")) or (bool(CJK_NAME.search(base)) and not LATIN_GOTHIC.search(base))
         elif sub in ("TrueType", "Type1", "MMType1"): d = f; cjk = False   # single-byte fonts cannot hold CJK text by themselves
         else: return None
         fd = self.dict(d.get("FontDescriptor"))
@@ -318,8 +357,10 @@ def check(path):
         pg = p.pages(); r["page_count"] = len(pg)
         for i, (d, res) in enumerate(pg, 1):
             seen = set(); src = list(p.fonts(res, seen))
-            for a in p.get(d.get("Annots")) or []:          # form fields and stamps carry their own fonts
-                for ap in p.dict(p.dict(a).get("AP")).values():
+            notes = p.get(d.get("Annots"))
+            for a in map(p.dict, notes if isinstance(notes, list) else []):          # form fields and stamps carry their own fonts
+                if a.get("Subtype") == "Widget" and not p.dict(a.get("AP")): src.append(p.field_font(a))
+                for ap in p.dict(a.get("AP")).values():
                     s = p.dict(ap)
                     for x in ([s] if "Resources" in s else [p.dict(v) for v in s.values()]):
                         if "Resources" in x: src += p.fonts(x["Resources"], seen)
@@ -327,7 +368,8 @@ def check(path):
             if bad: r["pages"].append(i); r["fonts"] = sorted(set(r["fonts"]) | set(bad))
         if r["fonts"]: r["status"] = "at-risk"
         elif not pg or p.unread: r["status"] = "unknown"; r["reason"] = "could not read its structure"
-    except (Bad, OSError, RecursionError) as e: r["status"] = "unknown"; r["reason"] = str(e)
+    except (Bad, OSError) as e: r["status"] = "unknown"; r["reason"] = str(e)
+    except Exception as e: r["status"] = "unknown"; r["reason"] = f"could not read its structure ({type(e).__name__})"   # one odd file must not stop a folder scan
     return r
 
 
@@ -342,10 +384,10 @@ def spans(a):
 def main(argv):
     as_json = "--json" in argv; args = [a for a in argv if a != "--json"]
     if not args or "-h" in args or "--help" in args: print(__doc__.strip()); return 0 if args else 2
-    files = []
+    files = []; closed = []
     for a in args:
         if os.path.isdir(a):
-            for d, _, fs in sorted(os.walk(a)): files += [os.path.join(d, f) for f in sorted(fs) if f.lower().endswith(".pdf")]
+            for d, _, fs in sorted(os.walk(a, onerror=closed.append)): files += [os.path.join(d, f) for f in sorted(fs) if f.lower().endswith(".pdf")]
         else: files.append(a)
     rs = []
     for f in files:
@@ -354,10 +396,11 @@ def main(argv):
         if r["status"] == "at-risk": print(f"AT RISK  {f}\n         not embedded: {', '.join(r['fonts'])}   pages: {spans(r['pages'])}")
         elif r["status"] == "unknown": print(f"UNKNOWN  {f}\n         {r['reason']}")
         elif len(files) == 1: print(f"OK       {f}")
+    for e in closed: print(f"CANNOT OPEN FOLDER  {e.filename}: {e.strerror}", file=sys.stderr)
     c = {s: sum(r["status"] == s for r in rs) for s in ("ok", "at-risk", "unknown")}
     if as_json: print(json.dumps(rs, ensure_ascii=False, indent=1))
     elif len(files) != 1: print(f"{len(files)} files: {c['at-risk']} at risk, {c['unknown']} not checked, {c['ok']} ok")
-    return 1 if c["at-risk"] else 2 if c["unknown"] else 0
+    return 1 if c["at-risk"] else 2 if c["unknown"] or closed or not files else 0
 
 
 if __name__ == "__main__": sys.exit(main(sys.argv[1:]))

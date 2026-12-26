@@ -39,6 +39,26 @@ class Check(unittest.TestCase):
     def test_annotation(self):
         x = "<</Type/Annot/AP<</N 11 0 R>>>>||<</Subtype/Form/Resources<</Font<</G " + cid("MS-Gothic") + ">>>>>>"
         r = self.run_on(pdf("<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>", x, "/Annots[10 0 R]")); self.assertEqual(r["fonts"], ["MS-Gothic"])
+    def test_update_wins(self):
+        """a font replaced by a later object stream: the newest copy counts, in both directions"""
+        for old, new, want in ((cid(), cid(emb="/FontFile2 9 0 R"), "ok"), (cid(emb="/FontFile2 9 0 R"), cid(), "at-risk")):
+            for packed in (False, True):
+                z = zlib.compress(b"5 0 " + new.encode()); u = b"30 0 obj\n<</Type/ObjStm/N 1/First 4/Filter/FlateDecode/Length %d>>\nstream\n" % len(z) + z + b"\nendstream\nendobj\n"
+                self.assertEqual(self.run_on(pdf(old, packed=packed)+u)["status"], want, (want, packed))
+    def test_fonts_behind_a_mask_or_type3(self):
+        plain = "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"; g = "<</Subtype/Form/Resources<</Font<</G " + cid() + ">>>>>>"
+        self.assertEqual(self.run_on(pdf(plain, g, "/Resources<</ExtGState<</S<</SMask<</G 10 0 R>>>>>>>>"))["fonts"], ["MS-Mincho"])
+        self.assertEqual(self.run_on(pdf("<</Type/Font/Subtype/Type3/Resources<</Font<</G " + cid() + ">>>>>>"))["fonts"], ["MS-Mincho"])
+    def test_names(self):
+        for n, want in (("NotoSansJP-Regular", "at-risk"), ("MicrosoftYaHei", "at-risk"), ("CenturyGothic", "ok"), ("FranklinGothic-Book", "ok")):
+            self.assertEqual(self.run_on(pdf(cid(n).replace("UniJIS-UCS2-H", "Identity-H").replace("Japan1", "Identity")))["status"], want, n)
+    def test_odd_annotations(self):
+        for a in ("true", "5", "[5 true (x)]"): self.assertEqual(self.run_on(pdf(cid(), page="/Annots " + a))["status"], "at-risk")
+    def test_unreadable_folder_is_not_clean(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = os.path.join(t, "x"); os.mkdir(d); os.chmod(d, 0)
+            try: self.assertEqual(m.main([d]), 2)
+            finally: os.chmod(d, 0o700)
     def test_garbage(self):
         for b in (b"", b"hello", b"%PDF-1.4\n1 0 obj <<", b"%PDF-1.4\n" + b"1 0 obj [" * 200, b"%PDF-1.4\n1 0 obj (" + b"(" * 5000):
             self.assertEqual(self.run_on(b)["status"], "unknown")
