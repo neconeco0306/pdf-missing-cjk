@@ -53,7 +53,7 @@ getDocument({ data, cMapUrl: "<path or URL of pdfjs-dist/cmaps>/", cMapPacked: t
 
 The checker prints the maps a file needs (`needs character maps`). This line does not change the result or the exit code. Of 1,588 different PDFs on one Japanese user's Mac, 50 (3%) named such a map.
 
-PDFs that use `Identity-H` with a Japanese, Chinese or Korean font and no `ToUnicode` table can have a similar problem. The checker does not report those.
+PDFs that use `Identity-H` with a Japanese, Chinese or Korean font and no `ToUnicode` table can have a similar problem. The checker does not report those, and they are common: in [a survey of public Japanese PDFs](https://github.com/neconeco0306/japanese-pdf-survey), 76 files lost half or more of their Japanese in pdf.js, and the checker printed `needs character maps` for only 20 of them. [cjk-pdf-repair](https://github.com/neconeco0306/cjk-pdf-repair) handles both kinds.
 
 ## What it does not tell you
 
