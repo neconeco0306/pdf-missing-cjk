@@ -349,9 +349,14 @@ class PDF:
         if any(k in fd for k in ("FontFile", "FontFile2", "FontFile3")): return None
         return base if cjk else None
 
+    def cmap(self, f):
+        """name of the predefined character map a font relies on, or None"""
+        enc = self.get(f.get("Encoding"))
+        return str(enc) if self.get(f.get("Subtype")) == "Type0" and isinstance(enc, Name) and not enc.startswith("Identity") else None
+
 
 def check(path):
-    r = {"file": path, "status": "ok", "fonts": [], "pages": []}
+    r = {"file": path, "status": "ok", "fonts": [], "pages": [], "cmaps": []}
     try:
         with open(path, "rb") as fh: p = PDF(fh.read())
         pg = p.pages(); r["page_count"] = len(pg)
@@ -364,6 +369,7 @@ def check(path):
                     s = p.dict(ap)
                     for x in ([s] if "Resources" in s else [p.dict(v) for v in s.values()]):
                         if "Resources" in x: src += p.fonts(x["Resources"], seen)
+            r["cmaps"] = sorted(set(r["cmaps"]) | {n for n in map(p.cmap, src) if n})
             bad = sorted({n for n in map(p.risky, src) if n})
             if bad: r["pages"].append(i); r["fonts"] = sorted(set(r["fonts"]) | set(bad))
         if r["fonts"]: r["status"] = "at-risk"
@@ -395,7 +401,8 @@ def main(argv):
         if as_json: continue
         if r["status"] == "at-risk": print(f"AT RISK  {f}\n         not embedded: {', '.join(r['fonts'])}   pages: {spans(r['pages'])}")
         elif r["status"] == "unknown": print(f"UNKNOWN  {f}\n         {r['reason']}")
-        elif len(files) == 1: print(f"OK       {f}")
+        elif len(files) == 1 or r["cmaps"]: print(f"OK       {f}")
+        if r["cmaps"]: print(f"         needs character maps (pdf.js: cMapUrl): {', '.join(r['cmaps'])}")
     for e in closed: print(f"CANNOT OPEN FOLDER  {e.filename}: {e.strerror}", file=sys.stderr)
     c = {s: sum(r["status"] == s for r in rs) for s in ("ok", "at-risk", "unknown")}
     if as_json: print(json.dumps(rs, ensure_ascii=False, indent=1))

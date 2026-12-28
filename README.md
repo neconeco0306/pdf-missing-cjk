@@ -34,6 +34,27 @@ Look at the result before you use it:
 
 If you can make the PDF again, embedding the fonts when you export is better. Sending the PDF's text along with the PDF is another option, and is what the reporter did.
 
+## If your program reads PDFs with pdf.js
+
+Many of the same PDFs also need a *character map* (`90ms-RKSJ-H`, `GBK-EUC-H`, `UniJIS-UCS2-H`, ...) to turn their bytes into text. pdf.js has these maps in a separate folder and only uses them if you say where they are. Without them, `getTextContent()` still succeeds, but the Japanese, Chinese or Korean text is not in the result. The only sign is a console warning.
+
+Measured with pdf.js 7.0.526, same file, with and without the maps:
+
+| PDF | without | with |
+|---|---|---|
+| [A 77-page guide from Japan's METI](https://web.archive.org/web/20130120233837/http://www.meti.go.jp/policy/alcohol/1seizo-tebiki.pdf) | 476 characters | 45,868 characters |
+| One-line test invoice, `90ms-RKSJ-H` | `Total 12,800` | `請求書 合計金額 株式会社Total 12,800` |
+
+The fix is two options:
+
+```js
+getDocument({ data, cMapUrl: "<path or URL of pdfjs-dist/cmaps>/", cMapPacked: true })
+```
+
+The checker prints the maps a file needs (`needs character maps`). This line does not change the result or the exit code. Of 1,588 different PDFs on one Japanese user's Mac, 50 (3%) named such a map.
+
+PDFs that use `Identity-H` with a Japanese, Chinese or Korean font and no `ToUnicode` table can have a similar problem. The checker does not report those.
+
 ## What it does not tell you
 
 - "At risk" does not mean every reader fails. Many substitute a font correctly. A font that is listed on the page but never used is reported too.
@@ -58,3 +79,5 @@ Written with an AI assistant (Claude). MIT license.
 - 直す(Mac): `swift flatten.swift 請求書.pdf 直した請求書.pdf`
 
 PDFは外に送りません。直したPDFは画像になるので、文字の選択や検索はできなくなります。数字どうしが重なる事もあるので、使う前に目で確かめてください。細かい表では、画像にするとかえって読み落とすという報告もあります。作り直せるなら、フォントを埋め込んで書き出す方が確実です。
+
+pdf.js を使うプログラムでは、`cMapUrl` を指定しないと、同じ種類のPDFの日本語が結果から抜けます(エラーにはならず、警告だけ出ます)。経済産業省の77ページの手引きでは、45,868字が476字になりました。直し方は上の英語の節の2つの設定です。

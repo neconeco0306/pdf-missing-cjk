@@ -52,6 +52,10 @@ class Check(unittest.TestCase):
     def test_names(self):
         for n, want in (("NotoSansJP-Regular", "at-risk"), ("MicrosoftYaHei", "at-risk"), ("CenturyGothic", "ok"), ("FranklinGothic-Book", "ok")):
             self.assertEqual(self.run_on(pdf(cid(n).replace("UniJIS-UCS2-H", "Identity-H").replace("Japan1", "Identity")))["status"], want, n)
+    def test_character_maps(self):
+        self.assertEqual(self.run_on(pdf(cid()))["cmaps"], ["UniJIS-UCS2-H"])
+        self.assertEqual(self.run_on(pdf(cid().replace("UniJIS-UCS2-H", "Identity-H")))["cmaps"], [])
+        self.assertEqual(self.run_on(pdf("<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>"))["cmaps"], [])
     def test_odd_annotations(self):
         for a in ("true", "5", "[5 true (x)]"): self.assertEqual(self.run_on(pdf(cid(), page="/Annots " + a))["status"], "at-risk")
     def test_unreadable_folder_is_not_clean(self):
